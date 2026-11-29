@@ -34,3 +34,13 @@ vim.api.nvim_create_autocmd("InsertEnter", {
     end
   end,
 })
+
+-- No spellcheck squiggles in .txt files. LazyVim's lazyvim_wrap_spell enables spell for
+-- text; this runs after it, so it wins. Wrap is left on.
+vim.api.nvim_create_autocmd("FileType", {
+  group = vim.api.nvim_create_augroup("text_no_spell", { clear = true }),
+  pattern = "text",
+  callback = function()
+    vim.opt_local.spell = false
+  end,
+})
