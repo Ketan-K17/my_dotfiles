@@ -50,3 +50,4 @@ eval "$(clii shell-init)"
 export PATH="$PATH:/Users/ketankunkalikar/.lmstudio/bin"
 # End of LM Studio CLI section
 
+alias python=python3
