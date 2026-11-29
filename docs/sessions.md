@@ -21,3 +21,21 @@ There are two ways to use them, and both work with the same files in `~/Desktop/
 Each session file is plain text with one URL per line. A blank line starts a new window, and lines beginning with `#` are ignored, so you can edit the files by hand.
 
 The first time each app or command runs, macOS asks for permission to control Safari. Allow it.
+
+**Cheat sheet**
+
+```sh
+# tabs only
+save_session work                    # front window
+save_session -a work                 # all windows
+load_session work                    # open
+load_session                         # fzf picker (Tab = multi)
+load_session -l                      # list
+load_session -e work                 # edit
+load_session -d work                 # delete
+
+# tabs + files (comma-separated, no spaces; files open in their default app)
+save_session a.pdf,~/b.pdf work
+save_session -a a.pdf,~/b.pdf work
+load_session work                    # reopens tabs and files
+```
