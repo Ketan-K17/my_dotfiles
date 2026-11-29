@@ -1,5 +1,5 @@
 {
-  "model": "haiku",
+  "model": "opus",
   "hooks": {
     "PreToolUse": [
       {
@@ -33,6 +33,10 @@
         ]
       }
     ]
+  },
+  "enabledPlugins": {
+    "agentlens@synced": false,
+    "tm-agent-crafter@synced": false
   },
   "theme": "light",
   "agentPushNotifEnabled": true
