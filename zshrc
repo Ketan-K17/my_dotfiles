@@ -40,6 +40,9 @@ eval "$(zoxide init zsh)"
 # Prompt
 eval "$(starship init zsh)"
 
+# Machine-specific settings and secrets (not tracked)
+[[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
+
 # Plugins (syntax-highlighting must stay last)
 source /opt/homebrew/share/zsh-autosuggestions/zsh-autosuggestions.zsh
 source /opt/homebrew/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
