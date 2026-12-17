@@ -35,8 +35,19 @@ wifi() {
     networksetup -setairportpower $iface off && echo "Wi-Fi off"
   else
     networksetup -setairportpower $iface on
-    sleep 2   # give the radio a moment to come up
-    networksetup -setairportnetwork $iface "$ssid" && echo "Connected to $ssid"
+    # macOS auto-joins known networks on power-up; a manual join racing it
+    # fails with -3900, so wait for that first and only join if it doesn't happen
+    local i
+    for i in {1..10}; do
+      ipconfig getifaddr $iface >/dev/null && { echo "Wi-Fi on, connected"; return; }
+      sleep 1
+    done
+    # networksetup exits 0 even on failure, so check its output instead
+    local out=$(networksetup -setairportnetwork $iface "$ssid" 2>&1)
+    if [[ -n $out ]]; then
+      echo "$out" >&2; return 1
+    fi
+    echo "Connected to $ssid"
   fi
 }
 
