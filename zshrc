@@ -28,6 +28,18 @@ alias cat='bat --paging=never'
 alias v='nvim'
 alias lg='lazygit'
 
+# Wi-Fi: `wifi` turns it off if on, else turns it on and joins Sandhya
+wifi() {
+  local iface=en0 ssid="Sandhya"
+  if networksetup -getairportpower $iface | grep -q "On"; then
+    networksetup -setairportpower $iface off && echo "Wi-Fi off"
+  else
+    networksetup -setairportpower $iface on
+    sleep 2   # give the radio a moment to come up
+    networksetup -setairportnetwork $iface "$ssid" && echo "Connected to $ssid"
+  fi
+}
+
 # fzf: Ctrl-R history, Ctrl-T files, Alt-C directories
 source <(fzf --zsh)
 export FZF_DEFAULT_COMMAND='fd --type f --hidden --exclude .git'
