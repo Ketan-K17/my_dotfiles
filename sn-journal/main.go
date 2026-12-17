@@ -217,7 +217,7 @@ type gosnStore struct {
 }
 
 func loadSession() (cache.Session, error) {
-	session.SetKeyringIdentity("sn-cli", "Session")
+	session.SetKeyringIdentity("StandardNotesCLI", "Session")
 	s, _, err := cache.GetSession(nil, true, "", "", false)
 	if err != nil {
 		return s, fmt.Errorf("loading sn-cli session (run `sn session --add`): %w", err)
