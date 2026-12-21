@@ -54,6 +54,43 @@ wifi() {
   fi
 }
 
+# Bluetooth (needs `brew install blueutil`):
+#   bt              fzf picker of paired devices (● connected); pick one to toggle it
+#   bt earphones    connect/disconnect the OnePlus Buds Pro 3
+#   bt headphones   connect/disconnect the Sony WH-CH720N
+#   bt on|off       turn Bluetooth on/off
+# Connecting turns Bluetooth on first. To add a label, put its address
+# (from `blueutil --paired`) in _bt_devices below.
+typeset -A _bt_devices=(
+  earphones  40-72-18-3e-8e-7a  # OnePlus Buds Pro 3
+  headphones a8-e6-e8-0b-78-11  # Sony WH-CH720N
+)
+bt() {
+  local addr
+  case $1 in
+    on|off) blueutil --power $1 && echo "Bluetooth $1"; return ;;
+    "")
+      # one "<addr>\t● name" line per paired device, ● marking connected ones
+      addr=$(blueutil --paired --format json \
+        | jq -r '.[] | "\(.address)\t\(if .connected then "●" else "○" end) \(.name)"' \
+        | fzf --delimiter='\t' --with-nth=2 --height=~10 --reverse --prompt='bt> ' \
+        | cut -f1)
+      [[ -n $addr ]] || return ;;
+    *)
+      addr=${_bt_devices[$1]}
+      [[ -n $addr ]] || { echo "usage: bt [on|off|${(kj:|:)_bt_devices}]" >&2; return 1; } ;;
+  esac
+
+  if [[ $(blueutil --is-connected $addr) == 1 ]]; then
+    blueutil --disconnect $addr && echo "Disconnected ${1:-$addr}"
+  else
+    [[ $(blueutil --power) == 1 ]] || { blueutil --power 1; sleep 1; }
+    blueutil --connect $addr && echo "Connected ${1:-$addr}"
+  fi
+}
+_bt() { compadd -- on off ${(k)_bt_devices} }
+compdef _bt bt
+
 # fzf: Ctrl-R history, Ctrl-T files, Alt-C directories
 source <(fzf --zsh)
 export FZF_DEFAULT_COMMAND='fd --type f --hidden --exclude .git'
