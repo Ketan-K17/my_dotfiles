@@ -21,6 +21,7 @@ brew "tree-sitter-cli"
 brew "stow"
 brew "zsh-autosuggestions"
 brew "zsh-syntax-highlighting"
+brew "blueutil"
 
 # Apps
 cask "ghostty"
