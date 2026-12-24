@@ -117,3 +117,6 @@ export PATH="$PATH:/Users/ketankunkalikar/.lmstudio/bin"
 # End of LM Studio CLI section
 
 alias python=python3
+
+export JAVA_HOME=$(/usr/libexec/java_home)
+export PATH=$JAVA_HOME/bin:$PATH
