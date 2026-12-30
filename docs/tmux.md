@@ -61,6 +61,7 @@ Inside tmux:
 | `prefix 0`–`9` | Jump to window by number |
 | `prefix w` | Pick a window from a list (across sessions) |
 | `prefix f` | **Find** a window by name, title or visible text (ignores case) |
+| `prefix F` | Same search in an fzf popup, with the word highlighted in the preview (`bin/tmux_find_window`) |
 | `prefix l` | Toggle back to the last window |
 | `prefix &` | **Close** current window (asks for confirmation) |
 

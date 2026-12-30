@@ -1,0 +1,52 @@
+#!/bin/bash
+# Search tmux panes by window name, title or visible text (literal, ignoring
+# case), with the word highlighted in the preview. Enter jumps to the pane.
+# Bound to prefix F in tmux.conf. fzf calls it back with --list and --preview.
+
+# The tmux server's PATH may lack Homebrew
+export PATH="/opt/homebrew/bin:$PATH"
+
+tab=$'\t'
+
+# One row per matching pane: pane id, line of first match, label
+list() {
+  local query=$1 id label line
+  tmux list-panes -a -F "#{pane_id}$tab#S:#I #W$tab#{pane_title}" |
+    while IFS=$tab read -r id label title; do
+      label="$label  $title"
+      line=1
+      if [ -n "$query" ]; then
+        line=$(tmux capture-pane -p -t "$id" | /usr/bin/grep -niF -m1 -e "$query" | cut -d: -f1)
+        if [ -z "$line" ]; then
+          printf '%s\n' "$label" | /usr/bin/grep -qiF -e "$query" || continue
+          line=1
+        fi
+      fi
+      printf '%s\t%s\t%s\n' "$id" "$line" "$label"
+    done
+}
+
+preview() {
+  local query=$1 text
+  text=$(tmux capture-pane -p -t "$2")
+  # -C keeps every line, so grep only adds the highlighting
+  [ -n "$query" ] &&
+    printf '%s\n' "$text" | GREP_COLOR='1;30;43' /usr/bin/grep --color=always -iF -C 9999 -e "$query" ||
+    printf '%s\n' "$text"
+}
+
+case $1 in
+  --list) list "$2"; exit ;;
+  --preview) preview "$2" "$3"; exit ;;
+esac
+
+self=$(printf '%q' "$0")
+pane=$(fzf --disabled --reverse --no-multi --prompt 'find window: ' \
+  --delimiter "$tab" --with-nth 3 \
+  --bind "start:reload:$self --list {q}" \
+  --bind "change:reload:$self --list {q}" \
+  --preview "$self --preview {q} {1}" \
+  --preview-window 'down,70%,+{2}/2' </dev/null | cut -f1)
+
+[ -n "$pane" ] && tmux switch-client -t "$pane"
+exit 0
