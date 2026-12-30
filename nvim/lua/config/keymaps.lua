@@ -14,3 +14,12 @@ vim.keymap.set("n", "<leader>gk", function()
     vim.notify("git check-ignore failed: " .. vim.trim(out), vim.log.levels.ERROR)
   end
 end, { desc = "Git check-ignore current file" })
+
+-- d/c delete without copying (black hole register). Use x in visual mode to cut.
+-- An explicitly named register still works, e.g. "add
+for _, key in ipairs({ "d", "D", "c", "C" }) do
+  vim.keymap.set({ "n", "x" }, key, function()
+    local is_default = vim.tbl_contains({ '"', "+", "*" }, vim.v.register)
+    return (is_default and '"_' or "") .. key
+  end, { expr = true, desc = key .. " without copying" })
+end
