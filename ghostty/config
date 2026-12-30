@@ -1,7 +1,7 @@
 # Appearance
 theme = Catppuccin Mocha
-# True black instead of the theme's #1e1e2e
-background = #000000
+# IntelliJ dark grey instead of the theme's #1e1e2e
+background = #1e1f22
 font-family = JetBrainsMono Nerd Font
 font-size = 14
 background-opacity = 1
