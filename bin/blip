@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Send files with Blip (blip.net) from the terminal.
+
+  blip ls                         # devices and contacts, online or offline
+  blip send pixel file.pdf dir/   # any unique part of a name or email
+  pbpaste | blip send pixel -     # stdin arrives as text.txt
+  blip status                     # last 10 transfers
+
+Blip has no public API. This talks to the running app over its private local
+socket, the way its own window does, so a Blip update may break it. The protocol
+(protobuf over DRPC) was worked out from the Raycast extension for Blip:
+https://github.com/raycast/extensions/tree/main/extensions/blip-raycast
+"""
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+SOCKET = os.path.expanduser(
+    "~/Library/Group Containers/AY8UB8KTUX.blip/Library/Caches/sock")
+OUTBOX = os.path.expanduser("~/Library/Caches/blip-cli")
+STATE_VERSION = 1
+
+CREATED, COMPLETED, CANCELLED = 1, 8, 9
+STATUS = {1: "preparing", 2: "waiting for recipient", 3: "waiting for recipient",
+          4: "connecting", 5: "active", 6: "paused", 7: "resuming",
+          8: "done", 9: "cancelled"}
+# Pause, cancel, decline and revoke are recorded as errors but aren't failures
+USER_ACTIONS = {400, 401, 402, 403}
+
+# The parts of Blip's schema we read. Field number -> (name, type), where type is
+# "str", "int", "bytes" or a message name, and a "{}" prefix means a string map.
+SCHEMA = {
+    "Response": {1: ("id", "int"), 2: ("state", "bytes")},
+    "State": {1: ("version", "int"), 201: ("auth", "Auth"), 500: ("users", "Users"),
+              600: ("transfers", "{}Transfer")},
+    "Auth": {202: ("user_id", "str"), 204: ("device_id", "str")},
+    "Users": {1: ("discovered", "{}User"), 3: ("contacts", "{}int")},
+    "User": {1: ("email", "str"), 2: ("name", "str"), 7: ("devices", "{}Device"),
+             8: ("user_id", "str"), 9: ("is_contact", "int"), 10: ("is_self", "int")},
+    "Device": {1: ("device_id", "str"), 3: ("name", "str"), 4: ("reach", "Reach"),
+               6: ("is_self", "int")},
+    "Reach": {1: ("is_online", "int")},
+    "Transfer": {200: ("peer", "Peer"), 400: ("archive", "Archive"),
+                 600: ("local_err", "Err"), 601: ("remote_err", "Err"),
+                 700: ("direction", "int"), 800: ("status", "int"),
+                 1100: ("progress", "int"), 1300: ("updated_at", "Timestamp")},
+    "Peer": {1: ("user_id", "str"), 2: ("device_id", "str")},
+    "Archive": {1: ("items", "{}Item")},
+    "Item": {1: ("file", "Size"), 4: ("folder_stub", "Size")},
+    "Size": {1: ("size", "int")},
+    "Err": {1: ("code", "int"), 2: ("msg", "str"), 4: ("fatal", "int")},
+    "Timestamp": {1: ("seconds", "int")},
+}
+
+
+class BlipError(Exception):
+    pass
+
+
+# --- protobuf ---
+
+def varint(n):
+    out = bytearray()
+    while n > 127:
+        out.append(n & 127 | 128)
+        n >>= 7
+    out.append(n)
+    return bytes(out)
+
+
+def read_varint(buf, i):
+    result = shift = 0
+    while True:
+        byte = buf[i]
+        i += 1
+        result |= (byte & 127) << shift
+        shift += 7
+        if byte < 128:
+            return result, i
+
+
+def field(number, value):
+    """Encodes a length-delimited field: strings, bytes and nested messages."""
+    if isinstance(value, str):
+        value = value.encode()
+    return varint(number << 3 | 2) + varint(len(value)) + value
+
+
+def fields(buf):
+    i = 0
+    while i < len(buf):
+        tag, i = read_varint(buf, i)
+        wire = tag & 7
+        if wire == 0:
+            value, i = read_varint(buf, i)
+        else:
+            if wire == 2:
+                size, i = read_varint(buf, i)
+            elif wire in (1, 5):
+                size = 8 if wire == 1 else 4
+            else:
+                raise ValueError("unexpected wire type %d" % wire)
+            if i + size > len(buf):
+                raise ValueError("truncated message")
+            value, i = buf[i:i + size], i + size
+        yield tag >> 3, value
+
+
+def decode(kind, value):
+    if kind in ("int", "bytes"):
+        return value
+    if kind == "str":
+        return value.decode("utf-8", "replace")
+    out = {}
+    for number, raw in fields(value):
+        if number not in SCHEMA[kind]:
+            continue
+        name, sub = SCHEMA[kind][number]
+        if sub.startswith("{}"):
+            entry = dict(fields(raw))
+            sub = sub[2:]
+            default = 0 if sub == "int" else b""
+            out.setdefault(name, {})[entry.get(1, b"").decode()] = decode(
+                sub, entry.get(2, default))
+        else:
+            out[name] = decode(sub, raw)
+    return out
+
+
+# --- DRPC ---
+
+INVOKE, MESSAGE, ERROR, CLOSE, CLOSE_SEND = 1, 2, 3, 5, 6
+
+
+def call(method, request=b"", timeout=5):
+    def frame(kind, message_id, data):
+        return bytes([kind << 1 | 1, 1, message_id]) + varint(len(data)) + data
+
+    deadline = time.monotonic() + timeout
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(timeout)
+        sock.connect(SOCKET)
+        sock.sendall(frame(INVOKE, 1, ("/rpc.Service/" + method).encode())
+                     + frame(MESSAGE, 2, request) + frame(CLOSE_SEND, 3, b""))
+        buf = response = b""
+        while True:
+            try:
+                _, i = read_varint(buf, 1)
+                _, i = read_varint(buf, i)
+                size, i = read_varint(buf, i)
+                complete = len(buf) >= i + size
+            except IndexError:
+                complete = False
+            if not complete:
+                sock.settimeout(max(0.01, deadline - time.monotonic()))
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise BlipError("Blip closed the connection during %s" % method)
+                buf += chunk
+                continue
+            control, data, buf = buf[0], buf[i:i + size], buf[i + size:]
+            if control & 128:
+                continue
+            kind, done = control >> 1 & 63, control & 1
+            if kind == ERROR:
+                raise BlipError("Blip refused %s: %s" % (
+                    method, data[8:].decode("utf-8", "replace")))
+            if kind == MESSAGE:
+                response += data
+            if kind in (CLOSE, CLOSE_SEND) or kind == MESSAGE and done:
+                return response
+
+
+def dispatch(event, payload):
+    any_event = field(1, "type.googleapis.com/event." + event) + field(2, payload)
+    call("Dispatch", field(1, any_event))
+
+
+def get_state():
+    try:
+        state = decode("State", decode("Response", call("GetState"))["state"])
+    except (ValueError, IndexError, KeyError, AttributeError, TypeError) as error:
+        raise BlipError("can't read Blip's state; did Blip update? (%s)" % error)
+    if state.get("version") != STATE_VERSION:
+        raise BlipError("Blip's state format changed (version %s, expected %s)"
+                        % (state.get("version"), STATE_VERSION))
+    return state
+
+
+def connect():
+    """Returns Blip's state, starting the app in the background if needed."""
+    try:
+        state = get_state()
+    except (FileNotFoundError, ConnectionRefusedError):
+        print("Starting Blip...", file=sys.stderr)
+        if subprocess.run(["/usr/bin/open", "-g", "-b", "net.blip.macos"]).returncode:
+            raise BlipError("Blip isn't installed")
+        state = None
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not (state and state.get("auth")):
+            time.sleep(0.5)
+            try:
+                state = get_state()
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+        if state is None:
+            raise BlipError("Blip was started but isn't responding")
+    if not state.get("auth", {}).get("user_id"):
+        raise BlipError("open Blip and sign in first")
+    return state
+
+
+# --- commands ---
+
+def clean(text):
+    """Names come from other people; keep control characters off the terminal."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def recipients(state):
+    me, users = state["auth"], state.get("users", {})
+    devices, people = [], []
+    for user in users.get("discovered", {}).values():
+        user_id = user.get("user_id", "")
+        online = [d.get("reach", {}).get("is_online") for d in user.get("devices", {}).values()]
+        if user_id == me["user_id"] or user.get("is_self"):
+            for device in user.get("devices", {}).values():
+                if device.get("is_self") or device.get("device_id") == me.get("device_id"):
+                    continue
+                devices.append({"name": clean(device.get("name", "Unnamed device")), "email": "",
+                                "online": bool(device.get("reach", {}).get("is_online")),
+                                "peer": (user_id, device.get("device_id", ""))})
+        elif user.get("is_contact") or users.get("contacts", {}).get(user_id):
+            # People are addressed by user; Blip picks the device
+            email = clean(user.get("email", ""))
+            people.append({"name": clean(user.get("name", "")) or email, "email": email,
+                           "online": any(online), "peer": (user_id, "")})
+    by_name = lambda r: r["name"].lower()
+    return sorted(devices, key=by_name) + sorted(people, key=by_name)
+
+
+def label(recipient):
+    email = recipient["email"]
+    return recipient["name"] + (" <%s>" % email if email else "")
+
+
+def find_recipient(state, query):
+    everyone, q = recipients(state), query.lower()
+    matches = ([r for r in everyone if q in (r["name"].lower(), r["email"].lower())]
+               or [r for r in everyone if q in r["name"].lower() or q in r["email"].lower()])
+    if not q or not matches:
+        raise BlipError('no device or contact matches "%s" (try: blip ls)' % query)
+    if len(matches) > 1:
+        raise BlipError('"%s" matches several: %s' % (query, ", ".join(map(label, matches))))
+    return matches[0]
+
+
+def failure(transfer):
+    for key in ("local_err", "remote_err"):
+        err = transfer.get(key, {})
+        if (err.get("code") or err.get("msg")) and err.get("code") not in USER_ACTIONS:
+            if err.get("fatal") or transfer.get("status") == CANCELLED:
+                return clean(err.get("msg") or "Blip error %s" % err.get("code"))
+    return None
+
+
+def clean_outbox(state):
+    """Removes stdin copies once their transfer is over (Blip reads them until then)."""
+    for transfer_id in os.listdir(OUTBOX) if os.path.isdir(OUTBOX) else []:
+        if state.get("transfers", {}).get(transfer_id, {}).get("status") in (COMPLETED, CANCELLED):
+            shutil.rmtree(os.path.join(OUTBOX, transfer_id), ignore_errors=True)
+
+
+def cmd_ls(state):
+    rows = recipients(state)
+    if not rows:
+        print("No other devices or contacts yet.")
+    for r in rows:
+        print("%-8s %s" % ("online" if r["online"] else "offline", label(r)))
+
+
+def cmd_status(state):
+    me, users = state["auth"], state.get("users", {}).get("discovered", {})
+    people = {u.get("user_id"): u for u in users.values()}
+    transfers = sorted(state.get("transfers", {}).values(), reverse=True,
+                       key=lambda t: t.get("updated_at", {}).get("seconds", 0))
+    if not transfers:
+        print("No transfers.")
+    for t in transfers[:10]:
+        items = t.get("archive", {}).get("items", {})
+        total = sum((i.get("file") or i.get("folder_stub") or {}).get("size", 0)
+                    for i in items.values())
+        names = sorted(items) or ["(empty)"]
+        title = clean(names[0]) + (" + %d more" % (len(names) - 1) if len(names) > 1 else "")
+        peer = t.get("peer", {})
+        user = people.get(peer.get("user_id"), {})
+        name = user.get("name") or user.get("email") or "unknown"
+        if peer.get("user_id") == me["user_id"]:
+            name = user.get("devices", {}).get(peer.get("device_id"), {}).get("name") or name
+        incoming, status = t.get("direction") == 1, t.get("status")
+        text = STATUS.get(status, "unknown")
+        if incoming and status in (2, 3):
+            text = "waiting for you"
+        if failure(t):
+            text = "failed: " + failure(t)
+        elif total and status in (5, 6):
+            text += " %d%%" % min(100, 100 * t.get("progress", 0) // total)
+        print("%s %s  %s" % ("from" if incoming else "to  ", clean(name), title))
+        print("       %s" % text)
+
+
+def cmd_send(state, to, paths):
+    recipient = find_recipient(state, to)
+    transfer_id = str(uuid.uuid4()).upper()
+    missing = [p for p in paths if p != "-" and not os.path.exists(p)]
+    if missing:
+        raise BlipError("not found: " + ", ".join(missing))
+
+    locations = [os.path.abspath(p) for p in paths if p != "-"]
+    outbox = os.path.join(OUTBOX, transfer_id)
+    if "-" in paths:
+        text = sys.stdin.buffer.read()
+        if not text.strip():
+            raise BlipError("nothing on stdin")
+        os.makedirs(outbox, mode=0o700)
+        locations.append(os.path.join(outbox, "text.txt"))
+        with open(locations[-1], "wb") as f:
+            f.write(text)
+
+    user_id, device_id = recipient["peer"]
+    peer = field(1, user_id) + (field(2, device_id) if device_id else b"")
+    this = field(1, transfer_id)
+    inviting = False
+    try:
+        dispatch("TransferCreateRequested", this + field(2, peer))
+        dispatch("TransferAddContentRequested", this + b"".join(field(2, p) for p in locations))
+        inviting = True
+        dispatch("TransferInviteRequested", this + field(2, peer))
+    except (OSError, BlipError, KeyboardInterrupt) as error:
+        if inviting and not isinstance(error, BlipError):
+            # The invite may have gone out, so neither undo it nor call it unsent
+            raise BlipError("Blip didn't confirm the send; check blip status before retrying")
+        try:
+            dispatch("TransferRemoveRequested", this)  # leaves the files alone
+        except (OSError, BlipError):
+            pass
+        shutil.rmtree(outbox, ignore_errors=True)
+        raise
+    finally:
+        try:
+            # Creating a transfer opens Blip's window; this hides it again
+            dispatch("TransferDismiss", this)
+        except (OSError, BlipError):
+            pass
+
+    # Blip checks the files after the invite, so give it a moment to object
+    transfer = {}
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        transfer = get_state().get("transfers", {}).get(transfer_id, {})
+        if failure(transfer):
+            raise BlipError("send failed: " + failure(transfer))
+        if transfer.get("status", CREATED) != CREATED:
+            break
+        time.sleep(0.2)
+    else:
+        raise BlipError("Blip hasn't started the send yet; check blip status before retrying")
+    print("To %s: %s" % (label(recipient), STATUS.get(transfer["status"], "unknown")))
+    if not recipient["online"] and transfer["status"] != COMPLETED:
+        print("They're offline, so keep this Mac awake with Blip running until it goes through.")
+
+
+def main(args):
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    valid = {"ls": len(args) == 1, "status": len(args) == 1, "send": len(args) >= 3}
+    if not valid.get(args[0]):
+        raise BlipError("usage: blip ls | blip send <to> <path>... | blip status")
+    state = connect()
+    clean_outbox(state)
+    if args[0] == "ls":
+        cmd_ls(state)
+    elif args[0] == "status":
+        cmd_status(state)
+    else:
+        cmd_send(state, args[1], args[2:])
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except socket.timeout:
+        sys.exit("blip: Blip isn't responding; try quitting and reopening it")
+    except (BlipError, OSError) as error:
+        sys.exit("blip: %s" % error)
